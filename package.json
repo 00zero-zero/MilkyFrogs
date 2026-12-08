@@ -1,0 +1,22 @@
+{
+  "name": "milkyfrogs",
+  "version": "0.1.0",
+  "description": "A living colony of Milky Frogs for your GitHub profile.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "pnpm@10.30.0",
+  "exports": {
+    "./engine": "./src/naiwa/simulation.mjs"
+  },
+  "scripts": {
+    "render": "uv run --locked node src/cli.mjs",
+    "help": "node src/cli.mjs --help"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
+  }
+}

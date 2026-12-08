@@ -1,0 +1,31 @@
+name: Update MilkyFrogs
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: milkyfrogs
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # Provision your authorized asset pack before invoking the action.
+      - uses: Xalzeroph/MilkyFrogs@main
+        with:
+          config: milkyfrogs.json
+          assets: path/to/authorized-motion-pack
+          output: milkyfrogs
+          readme: README.md
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - shell: bash
+        run: |
+          git add -- README.md milkyfrogs
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update MilkyFrogs colony"
+          git push

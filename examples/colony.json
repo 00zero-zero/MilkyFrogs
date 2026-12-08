@@ -1,0 +1,15 @@
+{
+  "owner": "octocat",
+  "habitats": [
+    {
+      "id": "home",
+      "role": "cosmos"
+    },
+    {
+      "id": "garden"
+    },
+    {
+      "id": "pond"
+    }
+  ]
+}

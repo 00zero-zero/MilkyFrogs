@@ -1,0 +1,46 @@
+name: MilkyFrogs
+description: Render a living colony of Milky Frogs for a GitHub profile
+inputs:
+  config:
+    description: Path to your colony configuration
+    required: true
+  assets:
+    description: Path to an authorized native motion pack
+    required: true
+  output:
+    description: Output directory in your profile repository
+    default: milkyfrogs
+  readme:
+    description: README with MilkyFrogs markers
+    default: README.md
+  token:
+    description: Optional GitHub token for contribution data
+    required: false
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+      with:
+        version: '10.30.0'
+        run_install: false
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: '22'
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        version: '0.10.0'
+    - shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        ASSETS: ${{ inputs.assets }}
+        OUTPUT: ${{ inputs.output }}
+        README: ${{ inputs.readme }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        pnpm install --frozen-lockfile
+        uv sync --locked
+        uv run --locked node src/cli.mjs --config "$GITHUB_WORKSPACE/$CONFIG" --assets "$GITHUB_WORKSPACE/$ASSETS" --output "$GITHUB_WORKSPACE/$OUTPUT" --readme "$GITHUB_WORKSPACE/$README"
+branding:
+  icon: heart
+  color: yellow

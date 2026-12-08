@@ -1,0 +1,18 @@
+[project]
+name = "milkyfrogs"
+description = "Native motion and wardrobe compilation for MilkyFrogs."
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = ["pillow==13.0.0", "numpy==2.5.5", "opencv-python-headless==5.1.0.95"]
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["uv_build==0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "profile_atelier"
+module-root = "python"

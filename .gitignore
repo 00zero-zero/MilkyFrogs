@@ -1,0 +1,9 @@
+.venv/
+node_modules/
+.cache/
+__pycache__/
+*.pyc
+/data/
+/milkyfrogs/
+/assets/naiwa/*
+!/assets/naiwa/appearance.json

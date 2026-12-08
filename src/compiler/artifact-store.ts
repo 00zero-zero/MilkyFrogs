@@ -1,0 +1,251 @@
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import { prepareRasterDelivery } from './raster-delivery.ts';
+import type { RasterBoxes, RasterIndex } from './raster-delivery.ts';
+import { hash, hashFile } from '../core/hash.ts';
+import { mapConcurrent } from '../core/concurrency.ts';
+import { writeAtomic, writeIfChanged } from '../core/storage.ts';
+
+interface SvgDeliveryRecord {
+  readonly input: string;
+  readonly output: string;
+  readonly bytes: number;
+  readonly independentBytes: number;
+  readonly textures: readonly string[];
+  readonly visual: {
+    readonly width: number;
+    readonly height: number;
+    readonly aspect: number | null;
+    readonly animationCount: number;
+    readonly textCount: number;
+    readonly shapeCount: number;
+    readonly reducedMotion: boolean;
+  };
+  readonly work: {
+    readonly animationNodes: number;
+    readonly rasterPixels: number;
+    readonly rasters: number;
+    readonly unknownRasters: number;
+  };
+}
+
+interface ProjectionRecord {
+  readonly input: string;
+  readonly output: string;
+  readonly textures: readonly string[];
+  readonly projection: {
+    readonly texture: string;
+    readonly width: number;
+    readonly height: number;
+    readonly offsets: Readonly<Record<string, readonly [number, number]>>;
+  } | null;
+}
+
+type DeliveryRecord = SvgDeliveryRecord | ProjectionRecord;
+
+export interface ArtifactRecipe {
+  readonly name: string;
+  readonly input: string;
+  readonly signature?: string;
+  readonly prepare?: () => void;
+  readonly dependency?: () => Promise<unknown>;
+  render: () => string | Promise<string>;
+}
+
+/** Owns materialized recipes and source fingerprints for one build. */
+export function createAssetStore(root: string, rasterBoxes: RasterBoxes) {
+  const directory = path.join(root, 'assets', 'atelier');
+  const generated = new Set<string>();
+  const sourceDigests = new Map<string, Promise<string>>();
+  const readText = (file: string) => fs.readFile(path.join(root, file), 'utf8');
+  const byteSize = async (file: string) => (await fs.stat(path.join(root, file))).size;
+  const readJson = async <T = unknown>(file: string): Promise<T> =>
+    JSON.parse(await readText(file)) as T;
+  const sourceHash = (file: string): Promise<string> => {
+    if (!sourceDigests.has(file)) sourceDigests.set(file, hashFile(path.join(root, file)));
+    return sourceDigests.get(file)!;
+  };
+  const write = writeIfChanged;
+  const save = async (name: string, s: string) => {
+    await write(path.join(directory, name), s);
+    // These strings are the exact independent SVG inputs to delivery.
+    // Hash their bytes here rather than reopening the generated file.
+    sourceDigests.set('assets/atelier/' + name, Promise.resolve(hash(s)));
+    generated.add(name);
+  };
+  const pngCache = new Map<string, Promise<string>>();
+  const dataUri = async (file: string, mime: string) =>
+    'data:' + mime + ';base64,' + (await fs.readFile(path.join(root, file))).toString('base64');
+  let delivery: Promise<RasterIndex> | undefined;
+  const png = (key: string, theme: string, viewport: string) => {
+    const name = key + '-' + theme + '.png|' + viewport;
+    delivery ??= prepareRasterDelivery(root, {
+      boxes: rasterBoxes,
+      sourceHash: (name) => sourceHash('assets/atelier/' + name),
+    });
+    if (!pngCache.has(name))
+      pngCache.set(
+        name,
+        delivery.then((files) => {
+          const { file, mime } = files[name];
+          return dataUri('assets/atelier/' + file, mime);
+        }),
+      );
+    return pngCache.get(name)!;
+  };
+  const prune = async () => {
+    const obsolete = (await fs.readdir(directory)).filter(
+      (file) =>
+        (file.endsWith('.svg') || /^naiwa-texture-[a-f0-9]+\.webp$/.test(file)) &&
+        !generated.has(file),
+    );
+    await mapConcurrent(obsolete, (file) => fs.unlink(path.join(directory, file)));
+  };
+  // Reuse only an artifact whose recipe and renderer closure are unchanged.
+  const cacheFile = path.join(root, 'data', 'profile', 'render-cache.json');
+  const prior = fs
+    .readFile(cacheFile, 'utf8')
+    .then((text) => JSON.parse(text) as Record<string, string>)
+    .catch((): Record<string, string> => ({}));
+  const existingFiles = fs.readdir(directory).then((files) => new Set(files));
+  // Delivery filenames already contain a digest of their complete bytes.
+  // Immutable products need an existence lookup, not a second full read.
+  const contentWrites = new Map<string, Promise<void>>();
+  const retainContentAddressed = async (name: string): Promise<boolean> => {
+    if (!(await existingFiles).has(name)) return false;
+    generated.add(name);
+    return true;
+  };
+  const saveContentAddressed = async (name: string, content: string | Uint8Array) => {
+    if (await retainContentAddressed(name)) return;
+    const existing = await existingFiles;
+    let pending = contentWrites.get(name);
+    if (!pending) {
+      pending = writeAtomic(path.join(directory, name), content)
+        .then(() => {
+          existing.add(name);
+        })
+        .finally(() => contentWrites.delete(name));
+      contentWrites.set(name, pending);
+    }
+    await pending;
+    generated.add(name);
+  };
+  // A delivery product is derived from an independent SVG and immutable texture names.
+  // Preserve its materialized output and measured metadata together.
+  const deliveryFile = path.join(root, 'data', 'profile', 'delivery-cache.json');
+  const priorDelivery = fs.readFile(deliveryFile, 'utf8')
+    .then((text) => JSON.parse(text) as Record<string, DeliveryRecord>)
+    .catch((): Record<string, DeliveryRecord> => ({}));
+  const nextDelivery = new Map<string, DeliveryRecord>();
+  const plannedDelivery = new Set<string>();
+  const keepDelivery = (name: string) => { plannedDelivery.add(name); };
+  const resolveDelivery = async (name: string, input: string) => {
+    const [previous, existing] = await Promise.all([priorDelivery, existingFiles]);
+    const record = previous[name];
+    if (record?.input !== input || !existing.has(record.output) ||
+        !record.textures.every((file) => existing.has(file) || generated.has(file))) return;
+    nextDelivery.set(name, record);
+    generated.add(record.output);
+    for (const file of record.textures) generated.add(file);
+    return record;
+  };
+  const recordDelivery = (name: string, record: DeliveryRecord) => {
+    nextDelivery.set(name, record);
+  };
+  const saveDelivery = async () => {
+    // A reused source program need not rerun its projection producer. Keep
+    // its receipt and the physical parent only while the actual plan uses it.
+    const [previous, existing] = await Promise.all([priorDelivery, existingFiles]);
+    for (const name of plannedDelivery) {
+      if (nextDelivery.has(name)) continue;
+      const record = previous[name];
+      if (!record || !('projection' in record) || !generated.has(record.output) ||
+          !record.textures.every(file => existing.has(file) || generated.has(file))) continue;
+      nextDelivery.set(name, record);
+      for (const file of record.textures) generated.add(file);
+    }
+    return write(
+      deliveryFile,
+      JSON.stringify(Object.fromEntries([...nextDelivery].sort(([a], [b]) => a.localeCompare(b)))) + '\n',
+    );
+  };
+  const jobKey = (job: ArtifactRecipe, signature: string) =>
+    hash(JSON.stringify([job.signature ?? signature, job.name, job.input]));
+  const resolve = async (job: ArtifactRecipe, signature: string) => {
+    const [previous, existing] = await Promise.all([prior, existingFiles]);
+    if (previous[job.name] === jobKey(job, signature) && existing.has(job.name))
+      return fs.readFile(path.join(directory, job.name), 'utf8');
+    return job.render();
+  };
+  const execute = async (jobs: readonly ArtifactRecipe[], signature: string) => {
+    const [previous, existing] = await Promise.all([prior, existingFiles]),
+      next = new Map<string, string>(),
+      reused = new Set<string>();
+    // Plan cache misses once before any render starts. Shared producers
+    // only receive demands from artifacts that will actually be regenerated.
+    const pending: ArtifactRecipe[] = [];
+    for (const job of jobs) {
+      const { name } = job,
+        key = jobKey(job, signature);
+      next.set(name, key);
+      if (previous[name] === key && existing.has(name)) {
+        generated.add(name);
+        reused.add('assets/atelier/' + name);
+      } else pending.push(job);
+    }
+    for (const job of pending) job.prepare?.();
+    // Start shared producers once after all demand has been registered.
+    // Independent recipes occupy the existing I/O pool while the expensive
+    // native producer runs; dependent recipes wait for that same promise.
+    const dependencies = new Map<() => Promise<unknown>, Promise<unknown>>();
+    const independent: ArtifactRecipe[] = [], dependent: ArtifactRecipe[] = [];
+    for (const job of pending) {
+      if (!job.dependency) {
+        independent.push(job);
+        continue;
+      }
+      dependent.push(job);
+      if (!dependencies.has(job.dependency)) {
+        const promise = Promise.resolve().then(job.dependency);
+        void promise.catch(() => {});
+        dependencies.set(job.dependency, promise);
+      }
+    }
+    try {
+      await mapConcurrent([...independent, ...dependent], async ({ name, render, dependency }) => {
+        if (dependency) await dependencies.get(dependency);
+        await save(name, await render());
+      });
+    } finally {
+      await Promise.allSettled(dependencies.values());
+    }
+    await write(
+      cacheFile,
+      JSON.stringify(
+        Object.fromEntries([...next].sort(([a], [b]) => a.localeCompare(b))),
+        null,
+        2,
+      ) + '\n',
+    );
+    return { reused, rendered: pending.length };
+  };
+  return {
+    readText,
+    byteSize,
+    readJson,
+    sourceHash,
+    write,
+    saveContentAddressed,
+    resolveDelivery,
+    recordDelivery,
+    keepDelivery,
+    saveDelivery,
+    png,
+    dataUri,
+    prune,
+    resolve,
+    execute,
+    generated,
+  };
+}

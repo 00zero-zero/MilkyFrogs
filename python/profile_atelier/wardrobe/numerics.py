@@ -19,6 +19,34 @@ _library = None
 _lock = Lock()
 
 
+def compiler_command(configured):
+    """Resolve the configured executable using the host command-line grammar."""
+    if not configured:
+        return [shutil.which("clang") or shutil.which("gcc") or shutil.which("cl") or "cc"]
+    executable = shutil.which(configured)
+    if executable:
+        return [executable]
+    if os.name != "nt":
+        return shlex.split(configured)
+
+    from ctypes import wintypes
+
+    parse = ctypes.WinDLL("shell32", use_last_error=True).CommandLineToArgvW
+    parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    release = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    arguments = parse(configured, ctypes.byref(count))
+    if not arguments:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return arguments[:count.value]
+    finally:
+        release(arguments)
+
+
 def kernels():
     global _library
     if _library is not None:
@@ -28,9 +56,7 @@ def kernels():
             return _library
         source = Path(__file__).with_name("kernels.c")
         configured = os.environ.get("CC") or sysconfig.get_config_var("CC")
-        compiler = shlex.split(configured) if configured else [
-            shutil.which("clang") or shutil.which("gcc") or shutil.which("cl") or "cc"
-        ]
+        compiler = compiler_command(configured)
         msvc = Path(compiler[0]).stem.lower() == "cl"
         flags = ["/nologo", "/O2", "/fp:strict", "/LD"] if msvc else [
             "-O3", "-ffp-contract=off", "-shared",
